@@ -15,6 +15,13 @@ const fmt = (sec) => {
   return `${m}:${String(s).padStart(2, '0')}`;
 };
 
+// 秒数を「X分Y秒」形式に変換（Y=0のときは「X分」のみ）
+const fmtCustomTime = (secs) => {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return s === 0 ? `${m}分` : `${m}分${s}秒`;
+};
+
 function playSound(type) {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -46,12 +53,14 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
   const [currentStep, setCurrentStep] = useState(0);
 
   // Timer state
-  const [timerMode, setTimerMode] = useState(null); // 'pomodoro' | '5217' | 'custom'
-  const [timerPhase, setTimerPhase] = useState('idle'); // 'idle' | 'focus' | 'break'
+  // timerPhase: 'idle' | 'focus' | 'focus_end' | 'break' | 'break_end'
+  const [timerMode, setTimerMode] = useState(null);
+  const [timerPhase, setTimerPhase] = useState('idle');
   const [timerSecs, setTimerSecs] = useState(0);
-  const [customFocusMin, setCustomFocusMin] = useState(25);
-  const [customBreakMin, setCustomBreakMin] = useState(5);
+  const [customFocusSecs, setCustomFocusSecs] = useState(25 * 60);
+  const [customBreakSecs, setCustomBreakSecs] = useState(5 * 60);
   const timerRef = useRef(null);
+  const soundLoopRef = useRef(null);
 
   useEffect(() => {
     const unsub = onSnapshot(doc(db, 'tasks', taskId), (snap) => {
@@ -64,12 +73,12 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
     return unsub;
   }, [taskId, navigate]);
 
-  // Timer engine
+  // Timer engine: 'focus_end' と 'break_end' では起動しない
   useEffect(() => {
-    if (!focusActive || timerPhase === 'idle' || !timerMode) return;
+    if (!focusActive || timerPhase === 'idle' || timerPhase === 'focus_end' || timerPhase === 'break_end' || !timerMode) return;
 
     const totalSecs = timerMode === 'custom'
-      ? (timerPhase === 'focus' ? customFocusMin * 60 : customBreakMin * 60)
+      ? (timerPhase === 'focus' ? customFocusSecs : customBreakSecs)
       : TIMER_MODES[timerMode][timerPhase];
     setTimerSecs(totalSecs);
 
@@ -80,20 +89,33 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
       if (remaining <= 0) {
         clearInterval(timerRef.current);
         setTimerSecs(0);
-        setTimerPhase(p => {
-          playSound(p === 'focus' ? 'focus_end' : 'break_end');
-          return p === 'focus' ? 'break' : 'focus';
-        });
+        // 次のフェーズへ自動移行せず、*_end フェーズで停止して音をループ
+        const soundType = timerPhase === 'focus' ? 'focus_end' : 'break_end';
+        const nextPhase = timerPhase === 'focus' ? 'focus_end' : 'break_end';
+        playSound(soundType);
+        if (soundLoopRef.current) clearInterval(soundLoopRef.current);
+        soundLoopRef.current = setInterval(() => playSound(soundType), 4000);
+        setTimerPhase(nextPhase);
       } else {
         setTimerSecs(remaining);
       }
     }, 1000);
 
     return () => clearInterval(timerRef.current);
-  }, [focusActive, timerPhase, timerMode, customFocusMin, customBreakMin]);
+  }, [focusActive, timerPhase, timerMode, customFocusSecs, customBreakSecs]);
 
   // Cleanup on unmount
-  useEffect(() => () => clearInterval(timerRef.current), []);
+  useEffect(() => () => {
+    clearInterval(timerRef.current);
+    if (soundLoopRef.current) clearInterval(soundLoopRef.current);
+  }, []);
+
+  const stopSoundLoop = useCallback(() => {
+    if (soundLoopRef.current) {
+      clearInterval(soundLoopRef.current);
+      soundLoopRef.current = null;
+    }
+  }, []);
 
   const startFocus = useCallback(async () => {
     try { await document.documentElement.requestFullscreen?.(); } catch {}
@@ -110,6 +132,7 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
 
   const exitFocus = useCallback(async () => {
     clearInterval(timerRef.current);
+    stopSoundLoop();
     setFocusActive(false);
     setTimerMode(null);
     setTimerPhase('idle');
@@ -117,10 +140,28 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
     } catch {}
-  }, []);
+  }, [stopSoundLoop]);
 
   const selectMode = useCallback((mode) => {
     setTimerMode(mode);
+    setTimerPhase('focus');
+  }, []);
+
+  // ユーザーが「休憩を始める」を押したとき（focus_end → break）
+  const startBreak = useCallback(() => {
+    stopSoundLoop();
+    setTimerPhase('break');
+  }, [stopSoundLoop]);
+
+  // ユーザーが「集中を始める」を押したとき（break_end → focus）
+  const startNextFocus = useCallback(() => {
+    stopSoundLoop();
+    setTimerPhase('focus');
+  }, [stopSoundLoop]);
+
+  // 休憩中のスキップ（break → focus）
+  const skipBreak = useCallback(() => {
+    clearInterval(timerRef.current);
     setTimerPhase('focus');
   }, []);
 
@@ -157,11 +198,6 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
     exitFocus();
   }, [taskId, exitFocus]);
 
-  const skipBreak = useCallback(() => {
-    clearInterval(timerRef.current);
-    setTimerPhase('focus');
-  }, []);
-
   const handleDelete = async () => {
     if (!confirm('この課題を削除しますか？')) return;
     await deleteDoc(doc(db, 'tasks', taskId));
@@ -196,14 +232,16 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
         timerMode={timerMode}
         timerPhase={timerPhase}
         timerSecs={timerSecs}
-        customFocusMin={customFocusMin}
-        customBreakMin={customBreakMin}
-        setCustomFocusMin={setCustomFocusMin}
-        setCustomBreakMin={setCustomBreakMin}
+        customFocusSecs={customFocusSecs}
+        customBreakSecs={customBreakSecs}
+        setCustomFocusSecs={setCustomFocusSecs}
+        setCustomBreakSecs={setCustomBreakSecs}
         onSelectMode={selectMode}
         onCompleteStep={completeStep}
         onCompleteTask={completeTask}
         onSkipBreak={skipBreak}
+        onStartBreak={startBreak}
+        onStartNextFocus={startNextFocus}
         onExit={exitFocus}
       />
     );
@@ -233,7 +271,6 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
       </header>
 
       <main className="container" style={{ paddingTop: '24px', paddingBottom: '40px' }}>
-        {/* Task info */}
         <div className="card" style={{ marginBottom: '16px' }}>
           <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
             <TypeBadge type={task.type} />
@@ -264,7 +301,6 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
           )}
         </div>
 
-        {/* Steps list */}
         {steps.length > 0 && (
           <div className="card" style={{ marginBottom: '20px' }}>
             <h2 style={{ fontSize: '14px', fontWeight: '700', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '16px' }}>
@@ -287,17 +323,11 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
                   }}
                 >
                   <div style={{
-                    width: '24px',
-                    height: '24px',
-                    borderRadius: '50%',
+                    width: '24px', height: '24px', borderRadius: '50%',
                     background: s.completed ? 'var(--success)' : i === currentStep && !allCompleted ? 'var(--primary)' : 'var(--border)',
                     color: s.completed || (i === currentStep && !allCompleted) ? 'white' : 'var(--text-muted)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: '12px',
-                    fontWeight: '700',
-                    flexShrink: 0,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    fontSize: '12px', fontWeight: '700', flexShrink: 0,
                   }}>
                     {s.completed ? '✓' : i + 1}
                   </div>
@@ -317,7 +347,6 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
           </div>
         )}
 
-        {/* Action button */}
         {allCompleted ? (
           <div style={{ textAlign: 'center' }}>
             <div style={{ fontSize: '40px', marginBottom: '12px' }}>🎉</div>
@@ -344,75 +373,58 @@ export default function TaskRunner({ taskId, navigate, darkMode, toggleDark }) {
 function FocusOverlay({
   task, step, currentStep, totalSteps, doneCount, progress, allCompleted,
   timerMode, timerPhase, timerSecs,
-  customFocusMin, customBreakMin, setCustomFocusMin, setCustomBreakMin,
-  onSelectMode, onCompleteStep, onCompleteTask, onSkipBreak, onExit,
+  customFocusSecs, customBreakSecs, setCustomFocusSecs, setCustomBreakSecs,
+  onSelectMode, onCompleteStep, onCompleteTask, onSkipBreak,
+  onStartBreak, onStartNextFocus, onExit,
 }) {
-  const focusTotal = timerMode === 'custom' ? customFocusMin * 60 : (timerMode ? TIMER_MODES[timerMode].focus : 1);
-  const breakTotal = timerMode === 'custom' ? customBreakMin * 60 : (timerMode ? TIMER_MODES[timerMode].break : 1);
+  const focusTotal = timerMode === 'custom' ? customFocusSecs : (timerMode ? TIMER_MODES[timerMode].focus : 1);
+  const breakTotal = timerMode === 'custom' ? customBreakSecs : (timerMode ? TIMER_MODES[timerMode].break : 1);
   const C = 2 * Math.PI * 70;
-  const elapsedPct = timerPhase === 'focus'
-    ? (1 - timerSecs / focusTotal) * 100
-    : timerPhase === 'break'
-    ? (1 - timerSecs / breakTotal) * 100
+  const elapsedPct =
+    timerPhase === 'focus' ? (1 - timerSecs / focusTotal) * 100
+    : timerPhase === 'break' ? (1 - timerSecs / breakTotal) * 100
+    : (timerPhase === 'focus_end' || timerPhase === 'break_end') ? 100
     : 0;
   const strokeOffset = C * (1 - elapsedPct / 100);
 
-  const bgColor = timerPhase === 'break'
+  const isBreakPhase = timerPhase === 'break' || timerPhase === 'break_end';
+  const bgColor = isBreakPhase
     ? 'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)'
     : 'linear-gradient(135deg, #1e1b4b 0%, #312e81 100%)';
 
   return (
     <div style={{
-      position: 'fixed',
-      inset: 0,
-      zIndex: 9999,
+      position: 'fixed', inset: 0, zIndex: 9999,
       background: bgColor,
-      display: 'flex',
-      flexDirection: 'column',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '24px',
-      color: 'white',
-      transition: 'background 0.5s',
+      display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+      padding: '24px', color: 'white', transition: 'background 0.5s',
     }}>
-      {/* Exit button */}
       <button
         onClick={onExit}
         style={{
-          position: 'absolute',
-          top: '16px',
-          right: '16px',
-          background: 'rgba(255,255,255,0.15)',
-          color: 'white',
-          border: 'none',
-          borderRadius: '8px',
-          padding: '8px 14px',
-          fontSize: '13px',
-          fontWeight: '600',
-          cursor: 'pointer',
+          position: 'absolute', top: '16px', right: '16px',
+          background: 'rgba(255,255,255,0.15)', color: 'white', border: 'none',
+          borderRadius: '8px', padding: '8px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer',
         }}
       >
         終了
       </button>
 
-      {/* Top progress bar */}
       <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '4px', background: 'rgba(255,255,255,0.15)' }}>
-        <div style={{ height: '100%', background: timerPhase === 'break' ? '#22c55e' : '#818cf8', width: `${progress}%`, transition: 'width 0.5s' }} />
+        <div style={{ height: '100%', background: isBreakPhase ? '#22c55e' : '#818cf8', width: `${progress}%`, transition: 'width 0.5s' }} />
       </div>
 
       <div style={{ maxWidth: '480px', width: '100%', textAlign: 'center' }}>
-        {/* Mode selection */}
         {timerPhase === 'idle' && (
           <ModeSelection
             onSelectMode={onSelectMode}
-            customFocusMin={customFocusMin}
-            customBreakMin={customBreakMin}
-            setCustomFocusMin={setCustomFocusMin}
-            setCustomBreakMin={setCustomBreakMin}
+            customFocusSecs={customFocusSecs}
+            customBreakSecs={customBreakSecs}
+            setCustomFocusSecs={setCustomFocusSecs}
+            setCustomBreakSecs={setCustomBreakSecs}
           />
         )}
 
-        {/* All completed */}
         {allCompleted && timerPhase !== 'idle' && (
           <>
             <div style={{ fontSize: '64px', marginBottom: '16px' }}>🎉</div>
@@ -424,113 +436,143 @@ function FocusOverlay({
           </>
         )}
 
-        {/* Break phase */}
-        {!allCompleted && timerPhase === 'break' && (
-          <BreakView
-            timerSecs={timerSecs}
-            C={C}
-            strokeOffset={strokeOffset}
-            currentStep={currentStep}
-            totalSteps={totalSteps}
-            step={step}
-            onSkipBreak={onSkipBreak}
-            timerMode={timerMode}
-            customBreakMin={customBreakMin}
+        {!allCompleted && timerPhase === 'focus' && (
+          <FocusView
+            step={step} currentStep={currentStep} totalSteps={totalSteps}
+            timerSecs={timerSecs} C={C} strokeOffset={strokeOffset}
+            onCompleteStep={totalSteps === 0 ? onCompleteTask : onCompleteStep}
+            timerMode={timerMode} taskTitle={task.title} customFocusSecs={customFocusSecs}
           />
         )}
 
-        {/* Focus phase */}
-        {!allCompleted && timerPhase === 'focus' && (
-          <FocusView
-            step={step}
-            currentStep={currentStep}
-            totalSteps={totalSteps}
-            timerSecs={timerSecs}
-            C={C}
-            strokeOffset={strokeOffset}
-            onCompleteStep={totalSteps === 0 ? onCompleteTask : onCompleteStep}
-            timerMode={timerMode}
-            taskTitle={task.title}
-            customFocusMin={customFocusMin}
+        {!allCompleted && timerPhase === 'focus_end' && (
+          <FocusEndView onStartBreak={onStartBreak} onSkipToFocus={onStartNextFocus} />
+        )}
+
+        {!allCompleted && timerPhase === 'break' && (
+          <BreakView
+            timerSecs={timerSecs} C={C} strokeOffset={strokeOffset}
+            currentStep={currentStep} totalSteps={totalSteps} step={step}
+            onSkipBreak={onSkipBreak} timerMode={timerMode} customBreakSecs={customBreakSecs}
           />
+        )}
+
+        {!allCompleted && timerPhase === 'break_end' && (
+          <BreakEndView onStartNextFocus={onStartNextFocus} />
         )}
       </div>
     </div>
   );
 }
 
-function ModeSelection({ onSelectMode, customFocusMin, customBreakMin, setCustomFocusMin, setCustomBreakMin }) {
+function ModeSelection({ onSelectMode, customFocusSecs, customBreakSecs, setCustomFocusSecs, setCustomBreakSecs }) {
   const [showCustomForm, setShowCustomForm] = useState(false);
-  const [localFocus, setLocalFocus] = useState(customFocusMin);
-  const [localBreak, setLocalBreak] = useState(customBreakMin);
+  const [localFocusSecs, setLocalFocusSecs] = useState(customFocusSecs);
+  const [localBreakSecs, setLocalBreakSecs] = useState(customBreakSecs);
 
   if (showCustomForm) {
-    const inputStyle = {
-      width: '80px',
-      padding: '8px 10px',
-      borderRadius: '8px',
-      border: '1.5px solid rgba(255,255,255,0.3)',
-      background: 'rgba(255,255,255,0.1)',
-      color: 'white',
-      fontSize: '18px',
-      fontWeight: '700',
-      textAlign: 'center',
+    const focusMin = Math.floor(localFocusSecs / 60);
+    const focusSec = localFocusSecs % 60;
+    const breakMin = Math.floor(localBreakSecs / 60);
+    const breakSec = localBreakSecs % 60;
+
+    const numInputStyle = {
+      width: '60px', padding: '8px 6px', borderRadius: '8px',
+      border: '1.5px solid rgba(255,255,255,0.3)', background: 'rgba(255,255,255,0.1)',
+      color: 'white', fontSize: '18px', fontWeight: '700', textAlign: 'center',
     };
-    const labelStyle = {
-      fontSize: '13px',
-      color: 'rgba(255,255,255,0.65)',
-      marginBottom: '8px',
+    const secSelectStyle = {
+      width: '60px', padding: '8px 4px', borderRadius: '8px',
+      border: '1.5px solid rgba(255,255,255,0.3)', background: 'rgba(30,27,75,0.9)',
+      color: 'white', fontSize: '18px', fontWeight: '700', textAlign: 'center',
+      cursor: 'pointer',
     };
+    const unitStyle = { fontSize: '14px', color: 'rgba(255,255,255,0.7)', fontWeight: '600' };
+    const labelStyle = { fontSize: '13px', color: 'rgba(255,255,255,0.65)', marginBottom: '10px' };
+
+    const valid = localFocusSecs >= 10 && localBreakSecs >= 10;
 
     return (
       <>
         <div style={{ fontSize: '40px', marginBottom: '20px' }}>⚙️</div>
         <h2 style={{ fontSize: '22px', fontWeight: '700', marginBottom: '8px' }}>カスタムタイマー</h2>
         <p style={{ color: 'rgba(255,255,255,0.65)', fontSize: '14px', marginBottom: '32px' }}>
-          集中と休憩の時間を設定してください
+          10秒単位で設定できます
         </p>
 
-        <div style={{ display: 'flex', gap: '24px', justifyContent: 'center', marginBottom: '32px' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-            <p style={labelStyle}>集中時間（分）</p>
-            <input
-              type="number"
-              min={1}
-              max={120}
-              value={localFocus}
-              onChange={e => setLocalFocus(Math.max(1, Math.min(120, Number(e.target.value))))}
-              style={inputStyle}
-            />
+        <div style={{ display: 'flex', gap: '28px', justifyContent: 'center', marginBottom: '32px' }}>
+          {/* 集中時間 */}
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+            <p style={labelStyle}>集中時間</p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <input
+                type="number" min={0} max={120} value={focusMin}
+                onChange={e => {
+                  const m = Math.max(0, Math.min(120, Number(e.target.value) || 0));
+                  setLocalFocusSecs(m * 60 + focusSec);
+                }}
+                style={numInputStyle}
+              />
+              <span style={unitStyle}>分</span>
+              <select
+                value={focusSec}
+                onChange={e => setLocalFocusSecs(focusMin * 60 + Number(e.target.value))}
+                style={secSelectStyle}
+              >
+                {[0, 10, 20, 30, 40, 50].map(s => (
+                  <option key={s} value={s}>{String(s).padStart(2, '0')}</option>
+                ))}
+              </select>
+              <span style={unitStyle}>秒</span>
+            </div>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-            <p style={labelStyle}>休憩時間（分）</p>
-            <input
-              type="number"
-              min={1}
-              max={60}
-              value={localBreak}
-              onChange={e => setLocalBreak(Math.max(1, Math.min(60, Number(e.target.value))))}
-              style={inputStyle}
-            />
+
+          {/* 休憩時間 */}
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+            <p style={labelStyle}>休憩時間</p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <input
+                type="number" min={0} max={60} value={breakMin}
+                onChange={e => {
+                  const m = Math.max(0, Math.min(60, Number(e.target.value) || 0));
+                  setLocalBreakSecs(m * 60 + breakSec);
+                }}
+                style={numInputStyle}
+              />
+              <span style={unitStyle}>分</span>
+              <select
+                value={breakSec}
+                onChange={e => setLocalBreakSecs(breakMin * 60 + Number(e.target.value))}
+                style={secSelectStyle}
+              >
+                {[0, 10, 20, 30, 40, 50].map(s => (
+                  <option key={s} value={s}>{String(s).padStart(2, '0')}</option>
+                ))}
+              </select>
+              <span style={unitStyle}>秒</span>
+            </div>
           </div>
         </div>
 
+        {!valid && (
+          <p style={{ color: '#f87171', fontSize: '13px', marginBottom: '12px' }}>
+            集中・休憩ともに10秒以上に設定してください
+          </p>
+        )}
+
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           <button
+            disabled={!valid}
             onClick={() => {
-              setCustomFocusMin(localFocus);
-              setCustomBreakMin(localBreak);
+              setCustomFocusSecs(localFocusSecs);
+              setCustomBreakSecs(localBreakSecs);
               onSelectMode('custom');
             }}
             style={{
-              background: '#818cf8',
-              border: 'none',
-              borderRadius: '14px',
-              padding: '16px 32px',
-              color: 'white',
-              fontSize: '16px',
-              fontWeight: '700',
-              cursor: 'pointer',
+              background: valid ? '#818cf8' : 'rgba(129,140,248,0.4)',
+              border: 'none', borderRadius: '14px', padding: '16px 32px',
+              color: 'white', fontSize: '16px', fontWeight: '700',
+              cursor: valid ? 'pointer' : 'not-allowed',
             }}
           >
             開始する
@@ -538,14 +580,9 @@ function ModeSelection({ onSelectMode, customFocusMin, customBreakMin, setCustom
           <button
             onClick={() => setShowCustomForm(false)}
             style={{
-              background: 'rgba(255,255,255,0.1)',
-              border: '1.5px solid rgba(255,255,255,0.25)',
-              borderRadius: '14px',
-              padding: '12px 32px',
-              color: 'rgba(255,255,255,0.7)',
-              fontSize: '14px',
-              fontWeight: '600',
-              cursor: 'pointer',
+              background: 'rgba(255,255,255,0.1)', border: '1.5px solid rgba(255,255,255,0.25)',
+              borderRadius: '14px', padding: '12px 32px',
+              color: 'rgba(255,255,255,0.7)', fontSize: '14px', fontWeight: '600', cursor: 'pointer',
             }}
           >
             戻る
@@ -568,14 +605,9 @@ function ModeSelection({ onSelectMode, customFocusMin, customBreakMin, setCustom
             key={key}
             onClick={() => key === 'custom' ? setShowCustomForm(true) : onSelectMode(key)}
             style={{
-              background: 'rgba(255,255,255,0.1)',
-              border: '1.5px solid rgba(255,255,255,0.25)',
-              borderRadius: '14px',
-              padding: '18px 24px',
-              color: 'white',
-              cursor: 'pointer',
-              textAlign: 'left',
-              transition: 'background 0.15s',
+              background: 'rgba(255,255,255,0.1)', border: '1.5px solid rgba(255,255,255,0.25)',
+              borderRadius: '14px', padding: '18px 24px', color: 'white',
+              cursor: 'pointer', textAlign: 'left', transition: 'background 0.15s',
             }}
             onMouseEnter={e => e.currentTarget.style.background = 'rgba(255,255,255,0.18)'}
             onMouseLeave={e => e.currentTarget.style.background = 'rgba(255,255,255,0.1)'}
@@ -583,7 +615,7 @@ function ModeSelection({ onSelectMode, customFocusMin, customBreakMin, setCustom
             <div style={{ fontSize: '16px', fontWeight: '700', marginBottom: '4px' }}>{mode.label}</div>
             <div style={{ fontSize: '13px', color: 'rgba(255,255,255,0.65)' }}>
               {key === 'custom'
-                ? `${customFocusMin}分集中 · ${customBreakMin}分休憩（変更可能）`
+                ? `${fmtCustomTime(customFocusSecs)}集中 · ${fmtCustomTime(customBreakSecs)}休憩（変更可能）`
                 : mode.detail}
             </div>
           </button>
@@ -599,13 +631,8 @@ function TimerRing({ C, strokeOffset, color, children }) {
       <svg width="160" height="160" style={{ transform: 'rotate(-90deg)' }}>
         <circle cx="80" cy="80" r="70" fill="none" stroke="rgba(255,255,255,0.15)" strokeWidth="8" />
         <circle
-          cx="80" cy="80" r="70"
-          fill="none"
-          stroke={color}
-          strokeWidth="8"
-          strokeLinecap="round"
-          strokeDasharray={`${C}`}
-          strokeDashoffset={`${strokeOffset}`}
+          cx="80" cy="80" r="70" fill="none" stroke={color} strokeWidth="8" strokeLinecap="round"
+          strokeDasharray={`${C}`} strokeDashoffset={`${strokeOffset}`}
           style={{ transition: 'stroke-dashoffset 1s linear' }}
         />
       </svg>
@@ -616,28 +643,19 @@ function TimerRing({ C, strokeOffset, color, children }) {
   );
 }
 
-function FocusView({ step, currentStep, totalSteps, timerSecs, C, strokeOffset, onCompleteStep, timerMode, taskTitle, customFocusMin }) {
+function FocusView({ step, currentStep, totalSteps, timerSecs, C, strokeOffset, onCompleteStep, timerMode, taskTitle, customFocusSecs }) {
   const modeLabel = timerMode === 'custom'
-    ? `カスタム (${customFocusMin}分)`
+    ? `カスタム (${fmtCustomTime(customFocusSecs)})`
     : timerMode ? TIMER_MODES[timerMode].label : '';
 
   return (
     <>
       <div style={{
-        background: 'rgba(255,255,255,0.1)',
-        borderRadius: '8px',
-        padding: '6px 16px',
-        display: 'inline-block',
-        fontSize: '13px',
-        color: 'rgba(255,255,255,0.7)',
-        marginBottom: '20px',
+        background: 'rgba(255,255,255,0.1)', borderRadius: '8px', padding: '6px 16px',
+        display: 'inline-block', fontSize: '13px', color: 'rgba(255,255,255,0.7)', marginBottom: '20px',
       }}>
         {totalSteps > 0 ? `ステップ ${currentStep + 1} / ${totalSteps}` : '集中モード'}
-        {timerMode && (
-          <span style={{ marginLeft: '8px', opacity: 0.7 }}>
-            · {modeLabel}
-          </span>
-        )}
+        {timerMode && <span style={{ marginLeft: '8px', opacity: 0.7 }}>· {modeLabel}</span>}
       </div>
 
       <TimerRing C={C} strokeOffset={strokeOffset} color="#818cf8">
@@ -658,30 +676,19 @@ function FocusView({ step, currentStep, totalSteps, timerSecs, C, strokeOffset, 
       {totalSteps > 1 && (
         <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginBottom: '28px' }}>
           {Array.from({ length: totalSteps }).map((_, i) => (
-            <div
-              key={i}
-              style={{
-                width: i === currentStep ? '24px' : '8px',
-                height: '8px',
-                borderRadius: '100px',
-                background: i < currentStep ? '#22c55e' : i === currentStep ? '#818cf8' : 'rgba(255,255,255,0.2)',
-                transition: 'all 0.3s',
-              }}
-            />
+            <div key={i} style={{
+              width: i === currentStep ? '24px' : '8px', height: '8px', borderRadius: '100px',
+              background: i < currentStep ? '#22c55e' : i === currentStep ? '#818cf8' : 'rgba(255,255,255,0.2)',
+              transition: 'all 0.3s',
+            }} />
           ))}
         </div>
       )}
 
-      <button
-        className="btn btn-success"
-        onClick={onCompleteStep}
-        style={{
-          fontSize: '16px',
-          padding: '14px 36px',
-          borderRadius: '14px',
-          boxShadow: '0 4px 20px rgba(34,197,94,0.4)',
-        }}
-      >
+      <button className="btn btn-success" onClick={onCompleteStep} style={{
+        fontSize: '16px', padding: '14px 36px', borderRadius: '14px',
+        boxShadow: '0 4px 20px rgba(34,197,94,0.4)',
+      }}>
         {totalSteps === 0 ? '✓ タスクを完了' : '✓ このステップを完了'}
       </button>
       <p style={{ marginTop: '12px', fontSize: '12px', color: 'rgba(255,255,255,0.4)' }}>
@@ -691,9 +698,43 @@ function FocusView({ step, currentStep, totalSteps, timerSecs, C, strokeOffset, 
   );
 }
 
-function BreakView({ timerSecs, C, strokeOffset, currentStep, totalSteps, step, onSkipBreak, timerMode, customBreakMin }) {
+function FocusEndView({ onStartBreak, onSkipToFocus }) {
+  return (
+    <>
+      <div style={{ fontSize: '64px', marginBottom: '16px' }}>🔔</div>
+      <h2 style={{ fontSize: '26px', fontWeight: '700', marginBottom: '8px' }}>集中タイム終了！</h2>
+      <p style={{ color: 'rgba(255,255,255,0.7)', fontSize: '14px', marginBottom: '32px', lineHeight: 1.6 }}>
+        お疲れ様でした。<br />ボタンを押すまでタイマーは始まりません。
+      </p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <button
+          onClick={onStartBreak}
+          style={{
+            background: '#22c55e', border: 'none', borderRadius: '14px',
+            padding: '16px 32px', color: 'white', fontSize: '16px', fontWeight: '700',
+            cursor: 'pointer', boxShadow: '0 4px 20px rgba(34,197,94,0.4)',
+          }}
+        >
+          ☕ 休憩を始める
+        </button>
+        <button
+          onClick={onSkipToFocus}
+          style={{
+            background: 'rgba(255,255,255,0.1)', border: '1.5px solid rgba(255,255,255,0.3)',
+            borderRadius: '14px', padding: '12px 32px',
+            color: 'rgba(255,255,255,0.8)', fontSize: '14px', fontWeight: '600', cursor: 'pointer',
+          }}
+        >
+          ⏭ 休憩をスキップして集中を続ける
+        </button>
+      </div>
+    </>
+  );
+}
+
+function BreakView({ timerSecs, C, strokeOffset, currentStep, totalSteps, step, onSkipBreak, timerMode, customBreakSecs }) {
   const modeLabel = timerMode === 'custom'
-    ? `カスタム (${customBreakMin}分)`
+    ? `カスタム (${fmtCustomTime(customBreakSecs)})`
     : timerMode ? TIMER_MODES[timerMode].label : '';
 
   return (
@@ -715,20 +756,34 @@ function BreakView({ timerSecs, C, strokeOffset, currentStep, totalSteps, step, 
         </p>
       )}
 
+      <button onClick={onSkipBreak} style={{
+        background: 'rgba(255,255,255,0.15)', color: 'white',
+        border: '1.5px solid rgba(255,255,255,0.3)', borderRadius: '10px',
+        padding: '10px 24px', fontSize: '14px', fontWeight: '600', cursor: 'pointer',
+      }}>
+        スキップして集中を続ける
+      </button>
+    </>
+  );
+}
+
+function BreakEndView({ onStartNextFocus }) {
+  return (
+    <>
+      <div style={{ fontSize: '64px', marginBottom: '16px' }}>🔔</div>
+      <h2 style={{ fontSize: '26px', fontWeight: '700', marginBottom: '8px' }}>休憩タイム終了！</h2>
+      <p style={{ color: 'rgba(255,255,255,0.7)', fontSize: '14px', marginBottom: '32px', lineHeight: 1.6 }}>
+        準備ができたら集中を始めましょう。<br />ボタンを押すまでタイマーは始まりません。
+      </p>
       <button
-        onClick={onSkipBreak}
+        onClick={onStartNextFocus}
         style={{
-          background: 'rgba(255,255,255,0.15)',
-          color: 'white',
-          border: '1.5px solid rgba(255,255,255,0.3)',
-          borderRadius: '10px',
-          padding: '10px 24px',
-          fontSize: '14px',
-          fontWeight: '600',
-          cursor: 'pointer',
+          background: '#818cf8', border: 'none', borderRadius: '14px',
+          padding: '16px 32px', color: 'white', fontSize: '16px', fontWeight: '700',
+          cursor: 'pointer', boxShadow: '0 4px 20px rgba(129,140,248,0.4)',
         }}
       >
-        スキップして集中を続ける
+        🎯 集中を始める
       </button>
     </>
   );
